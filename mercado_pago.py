@@ -1,10 +1,16 @@
 """Checkout Pro Orders adapter. Test-only until deployment and settlement validation."""
 import json
+import hashlib
+import hmac
+import re
+import time
 import os
 import urllib.request
 from decimal import Decimal, InvalidOperation
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urlsplit, parse_qs
 from uuid import uuid4
+from miniweb import session
+from finance import split
 
 API = 'https://api.mercadopago.com/v1/orders'
 class MPError(Exception):
@@ -55,9 +61,13 @@ def valid_url(url):
     except (ValueError, TypeError):
         return False
 
+def valid_checkout(url,order_id):
+    return (bool(re.fullmatch(r'ORDTST[A-Z0-9]{1,80}',order_id or '')) and valid_url(url)
+            and parse_qs(urlsplit(url).query).get('order_id')==[order_id])
+
 def matches(order, order_id, ref, cents):
     try:
-        return (str(order_id).startswith('ORDTST') and order['id']==order_id and order['external_reference']==ref
+        return (bool(re.fullmatch(r'ORDTST[A-Z0-9]{1,80}',str(order_id))) and order['id']==order_id and order['external_reference']==ref
                 and order['currency']=='BRL' and Decimal(order['total_amount'])==Decimal(amount(cents)))
     except (KeyError, TypeError, InvalidOperation, ValueError):
         return False
@@ -70,11 +80,52 @@ def credited(order, order_id, ref, cents):
     except (KeyError, TypeError, InvalidOperation, ValueError):
         return False
 
+def webhook_signature(secret, order_id, request_id, signature, now=None):
+    """Validate signed test notification; never trust its body as payment evidence."""
+    if not secret or len(secret)<16 or not re.fullmatch(r'ORDTST[A-Z0-9]{1,80}',order_id or ''):
+        return False
+    if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}',request_id or ''):
+        return False
+    try:
+        fields={}
+        for part in signature.split(','):
+            k,v=part.strip().split('=',1)
+            if k in fields:return False
+            fields[k]=v
+        ts=fields['ts']; received=fields['v1']
+        if not re.fullmatch(r'[0-9]{10,13}',ts) or not re.fullmatch(r'[0-9a-fA-F]{64}',received):
+            return False
+        moment=int(ts)/(1000 if len(ts)==13 else 1)
+        if abs((time.time() if now is None else now)-moment)>600:return False
+        message=f'id:{order_id.lower()};request-id:{request_id};ts:{ts};'
+        expected=hmac.new(secret.encode(),message.encode(),hashlib.sha256).hexdigest()
+        return hmac.compare_digest(expected,received.lower())
+    except (AttributeError,KeyError,ValueError):
+        return False
+
+def check_order(db,row):
+    if not re.fullmatch(r'ORDTST[A-Z0-9]{1,80}',row['order_id'] or ''):raise MPError('Order não é de teste')
+    order=call('GET',order_id=row['order_id'])
+    if not matches(order,row['order_id'],row['reference'],row['price']):
+        raise MPError('Order incompatível')
+    state='credited' if credited(order,row['order_id'],row['reference'],row['price']) else 'not_credited'
+    # Keep only allowlisted status values: no provider payload, credentials or personal data.
+    detail=order.get('status','')
+    if detail not in ('created','processing','processed','canceled','cancelled','expired','failed','refunded','charged_back','action_required'):
+        detail='other'
+    with db() as c:
+        c.execute("""INSERT INTO mp_verification(ride_id,state,provider_status,checked_at)
+            VALUES (?,?,?,?) ON CONFLICT(ride_id) DO UPDATE SET state=excluded.state,
+            provider_status=excluded.provider_status,checked_at=excluded.checked_at""",
+            (row['ride_id'],state,detail,int(time.time())))
+    return state
+
 def install(app, db, principal, request, jsonify, abort):
     with db() as c:
         c.execute('''CREATE TABLE IF NOT EXISTS mp_orders(
           ride_id INTEGER PRIMARY KEY, reference TEXT UNIQUE NOT NULL,
           idempotency TEXT UNIQUE NOT NULL, order_id TEXT UNIQUE, checkout_url TEXT)''')
+        c.execute('CREATE TABLE IF NOT EXISTS mp_verification(ride_id INTEGER PRIMARY KEY,state TEXT NOT NULL,provider_status TEXT NOT NULL,checked_at INTEGER NOT NULL)')
     @app.get('/payments/availability')
     def availability():
         return jsonify(test_enabled=enabled(), real_enabled=False)
@@ -90,12 +141,13 @@ def install(app, db, principal, request, jsonify, abort):
                       (i,'uzar-'+uuid4().hex,uuid4().hex))
             p=c.execute('SELECT * FROM mp_orders WHERE ride_id=?',(i,)).fetchone()
         if p['order_id']:
+            if not valid_checkout(p['checkout_url'],p['order_id']): abort(409)
             return jsonify(checkout_url=p['checkout_url'],test=True)
         try:
             data=call('POST',body=payload(p['reference'],r['price']),key=p['idempotency'])
             oid=data.get('id')
             url=data.get('checkout_url')
-            if not oid or not valid_url(url) or not matches(data,oid,p['reference'],r['price']):
+            if not oid or not valid_checkout(url,oid) or not matches(data,oid,p['reference'],r['price']):
                 raise MPError('Order incompatível')
             with db() as c:
                 c.execute('UPDATE mp_orders SET order_id=?, checkout_url=? WHERE ride_id=? AND order_id IS NULL',(oid,url,i))
@@ -112,7 +164,51 @@ def install(app, db, principal, request, jsonify, abort):
         if not enabled(): abort(503)
         if not r['order_id']: return jsonify(status='pending',test=True)
         try:
-            order=call('GET',order_id=r['order_id'])
-            if not matches(order,r['order_id'],r['reference'],r['price']): raise MPError('Order incompatível')
-            return jsonify(status='credited' if credited(order,r['order_id'],r['reference'],r['price']) else 'not_credited',test=True)
+            return jsonify(status=check_order(db,r),test=True)
         except MPError: return jsonify(error='Falha na consulta'),503
+
+    @app.post('/payments/webhook')
+    def webhook():
+        # Configure only the Test URL at the provider. Until enabled this endpoint is inert.
+        secret=os.getenv('MP_TEST_WEBHOOK_SECRET','')
+        if not enabled() or not secret: abort(503)
+        oid=request.args.get('data.id','')
+        if not webhook_signature(secret,oid,request.headers.get('X-Request-Id',''),request.headers.get('X-Signature','')):
+            abort(401)
+        with db() as c:
+            row=c.execute("""SELECT p.*,r.price FROM mp_orders p JOIN rides r ON r.id=p.ride_id
+                             WHERE p.order_id=? AND r.status='finished' AND r.method='online'""",(oid,)).fetchone()
+        if not row:return jsonify(ok=True,ignored=True)
+        try:
+            check_order(db,row)
+        except MPError:
+            return jsonify(error='Consulta temporariamente indisponível'),503
+        return jsonify(ok=True,test=True)
+
+    def admin_only():
+        if session.get('admin') is not True: abort(401)
+
+    @app.get('/admin/finance')
+    def admin_finance():
+        admin_only()
+        with db() as c:
+            rows=c.execute("""SELECT p.ride_id,r.price,p.order_id,v.state,v.provider_status,v.checked_at
+                              FROM mp_orders p JOIN rides r ON r.id=p.ride_id
+                              LEFT JOIN mp_verification v ON v.ride_id=p.ride_id
+                              ORDER BY p.ride_id DESC LIMIT 100""").fetchall()
+        return jsonify(entries=[dict(row) for row in rows if not row['order_id'] or row['order_id'].startswith('ORDTST')],
+                       test_enabled=enabled(),webhook_configured=bool(os.getenv('MP_TEST_WEBHOOK_SECRET')),real_enabled=False)
+
+    @app.post('/admin/finance/simulate')
+    def admin_simulate():
+        admin_only()
+        try:
+            raw_amount=request.form.get('amount','').replace(',','.')
+            raw_rate=request.form.get('rate','').replace(',','.')
+            if not re.fullmatch(r'[0-9]{1,6}(?:\.[0-9]{1,2})?',raw_amount) or not re.fullmatch(r'[0-9]{1,3}(?:\.[0-9]{1,2})?',raw_rate):abort(400)
+            cents=int(Decimal(raw_amount)*100)
+            bps=int(Decimal(raw_rate)*100)
+            if cents<=0:abort(400)
+            result=split(cents,bps)
+        except (ValueError,InvalidOperation):abort(400)
+        return jsonify(**result,simulation=True,transferred=False)
