@@ -1,5 +1,6 @@
 """Extensões locais de controle operacional. Não integra serviços de emergência."""
 import hmac, json, os, re, math
+import activation
 from pathlib import Path
 from miniweb import request, session, jsonify, render_template_string, abort, generate_password_hash, check_password_hash
 def install(app, db):
@@ -45,19 +46,36 @@ def install(app, db):
  @app.get('/admin')
  def adminpage():
   return render_template_string(Path(__file__).with_name('admin.html').read_text())
+ @app.post('/admin/activation/request')
+ def admin_activation():
+  d=request.form;email=activation.normalize_email(d.get('email',''));expected=os.getenv('UZAR_ADMIN_EMAIL','').strip().lower();purpose=d.get('purpose','')
+  if purpose not in ('register','recover'):abort(400)
+  if not activation.configured():abort(503)
+  if not expected or not hmac.compare_digest(email.encode(),expected.encode()):return jsonify(ok=True)
+  with db() as c:
+   if purpose=='register' and c.execute('SELECT 1 FROM admin_settings WHERE id=1').fetchone():abort(409)
+  activation.issue(db,email,'admin',purpose)
+  return jsonify(ok=True)
  @app.post('/admin/setup')
+ @app.post('/admin/recover')
  def adminsetup():
-  d=request.form; email=os.environ.get('UZAR_ADMIN_EMAIL','').strip().lower()
-  token=os.environ.get('UZAR_ADMIN_SETUP_CODE','')
-  password=d.get('password','')
-  if len(token)<24 or not email:abort(503)
+  d=request.form; email=os.environ.get('UZAR_ADMIN_EMAIL','').strip().lower();password=d.get('password','');code=d.get('code','').strip();recovering=request.path=='/admin/recover'
+  if not email or not hmac.compare_digest(d.get('email','').strip().lower().encode(),email.encode()):abort(403)
   if not 14<=len(password)<=128 or password!=d.get('confirm'):abort(400)
-  if not hmac.compare_digest(d.get('email','').strip().lower().encode(),email.encode()) or not hmac.compare_digest(d.get('code','').encode(),token.encode()):abort(403)
+  if recovering or activation.configured(): activation.verify(db,email,'admin','recover' if recovering else 'register','',code)
+  else:
+   # Preserve existing operator bootstrap if the email provider is not yet configured.
+   token=os.getenv('UZAR_ADMIN_SETUP_CODE','')
+   if len(token)<24 or not hmac.compare_digest(code.encode(),token.encode()):abort(403)
   with db() as c:
    c.execute('BEGIN IMMEDIATE')
-   if c.execute('SELECT 1 FROM admin_settings WHERE id=1').fetchone():abort(409)
-   c.execute('INSERT INTO admin_settings VALUES (1,?)',(generate_password_hash(password),))
-  session.clear();session.rotate();session['admin']=True
+   if not recovering and c.execute('SELECT 1 FROM admin_settings WHERE id=1').fetchone():abort(409)
+   c.execute('INSERT OR REPLACE INTO admin_settings VALUES (1,?)',(generate_password_hash(password),))
+  with app.lock:
+   for sid,(_,data) in list(app.sessions.items()):
+    if data.get('admin'):app.sessions.pop(sid,None)
+  session.clear();session.rotate()
+  if not recovering:session['admin']=True
   return jsonify(ok=True)
  @app.post('/admin/login')
  def adminlogin():

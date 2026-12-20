@@ -2,6 +2,7 @@ import os, sqlite3, secrets, json, urllib.request, re, hashlib, hmac
 from miniweb import Flask, request, session, jsonify, render_template_string, abort
 from miniweb import generate_password_hash, check_password_hash
 from pathlib import Path
+import activation
 from controls import install
 from geo import install as install_geo
 app=Flask(__name__); app.secret_key=os.environ.get('SECRET_KEY') or secrets.token_hex(32)
@@ -9,65 +10,83 @@ def db():
  c=sqlite3.connect(os.environ.get('DB_PATH','uzar.db')); c.row_factory=sqlite3.Row; return c
 with db() as c:
  c.executescript('CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY,email TEXT UNIQUE,password TEXT,role TEXT); CREATE TABLE IF NOT EXISTS rides(id INTEGER PRIMARY KEY, passenger INTEGER, driver INTEGER, origin TEXT,destination TEXT,price INTEGER,status TEXT,kind TEXT,method TEXT);')
+activation.install(db)
 principal=install(app,db)
 consume_quote=install_geo(app,db,principal)
 with db() as c:
  c.execute('CREATE TABLE IF NOT EXISTS account_recovery(user_id INTEGER PRIMARY KEY, code_hash TEXT NOT NULL)')
-def credentials(d):
- email=d.get('email','').strip().lower(); password=d.get('password',''); role=d.get('role','passenger')
- if getattr(request,'app_role',None) and request.app_role!=role: abort(403)
- if role not in ('passenger','driver','moto') or not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',email) or len(email)>254 or not 8<=len(password)<=128: abort(400)
- return email,password,role
+def role_for(d):
+ role=d.get('role','passenger')
+ if role not in ('passenger','driver','moto'):abort(400)
+ if getattr(request,'app_role',None) and request.app_role!=role:abort(403)
+ return role
+def password_for(d):
+ password=d.get('password','')
+ if not 8<=len(password)<=128:abort(400)
+ return password
 def signin(u):
  session.clear();session.rotate();session['uid']=u['id'];session['role']=u['role']
-def recovery(c,uid):
- code=secrets.token_urlsafe(24); digest=hashlib.sha256(code.encode()).hexdigest()
- c.execute('INSERT OR REPLACE INTO account_recovery VALUES (?,?)',(uid,digest));return code
+def revoke(uid):
+ session.clear();session.rotate()
+ with app.lock:
+  for sid,(_,data) in list(app.sessions.items()):
+   if data.get('uid')==uid:app.sessions.pop(sid,None)
+@app.get('/activation/availability')
+def activation_availability(): return jsonify(email_enabled=activation.configured(),sms_enabled=False)
+@app.post('/activation/request')
+def activation_request():
+ d=request.form; role=role_for(d); email=activation.normalize_email(d.get('email',''));purpose=d.get('purpose','')
+ if purpose not in ('register','recover'):abort(400)
+ if not activation.configured():abort(503)
+ phone=activation.normalize_phone(d.get('phone','')) if purpose=='register' else ''
+ with db() as c:
+  u=c.execute('SELECT id,role FROM users WHERE email=?',(email,)).fetchone()
+  if purpose=='register' and (u or c.execute('SELECT 1 FROM verified_phones WHERE role=? AND phone=?',(role,phone)).fetchone()):abort(409)
+  if purpose=='recover' and (not u or u['role']!=role):return jsonify(ok=True)
+ activation.issue(db,email,role,purpose,phone)
+ return jsonify(ok=True)
 @app.post('/register')
 def register():
- d=request.form; email,password,role=credentials(d)
- if password!=d.get('confirm'):abort(400)
+ d=request.form;role=role_for(d);email=activation.normalize_email(d.get('email',''));password=password_for(d);phone=activation.normalize_phone(d.get('phone',''));name=d.get('name','').strip()
+ if password!=d.get('confirm') or not 2<=len(name)<=100:abort(400)
+ activation.verify(db,email,role,'register',phone,d.get('code',''))
  with db() as c:
-  try: cur=c.execute('INSERT INTO users(email,password,role) VALUES(?,?,?)',(email,generate_password_hash(password),role))
+  try:
+   cur=c.execute('INSERT INTO users(email,password,role) VALUES(?,?,?)',(email,generate_password_hash(password),role));uid=cur.lastrowid
+   c.execute('INSERT INTO verified_phones VALUES (?,?,?)',(uid,role,phone))
+   c.execute('INSERT INTO profiles(user_id,name,phone,review) VALUES (?,?,?,?)',(uid,name,phone,'approved' if role=='passenger' else 'pending'))
   except sqlite3.IntegrityError:abort(409)
-  uid=cur.lastrowid;code=recovery(c,uid); signin({'id':uid,'role':role})
- return jsonify(ok=True,recovery_code=code)
+  signin({'id':uid,'role':role})
+ return jsonify(ok=True)
 @app.post('/account')
 @app.post('/login')
 def account():
- email,password,role=credentials(request.form)
+ d=request.form;role=role_for(d);password=password_for(d); login=d.get('login',d.get('email','')).strip().lower()
  with db() as c:
-  u=c.execute('SELECT * FROM users WHERE email=?',(email,)).fetchone()
+  if '@' in login: u=c.execute('SELECT * FROM users WHERE email=?',(activation.normalize_email(login),)).fetchone()
+  else: u=c.execute('SELECT u.* FROM users u JOIN verified_phones p ON u.id=p.user_id WHERE p.role=? AND p.phone=?',(role,activation.normalize_phone(login))).fetchone()
   if not u or not check_password_hash(u['password'],password) or u['role']!=role:abort(403)
   if c.execute('SELECT 1 FROM profiles WHERE user_id=? AND blocked=1',(u['id'],)).fetchone():abort(403)
   signin(u)
  return jsonify(ok=True)
 @app.post('/recover')
 def recover():
- d=request.form; email,password,role=credentials(d)
+ d=request.form;role=role_for(d);email=activation.normalize_email(d.get('email',''));password=password_for(d);code=d.get('code','').strip()
  if password!=d.get('confirm'):abort(400)
- code=d.get('code','').strip()
- if len(code)>128:abort(400)
  with db() as c:
-  c.execute('BEGIN IMMEDIATE')
-  u=c.execute('SELECT u.*,r.code_hash FROM users u JOIN account_recovery r ON u.id=r.user_id WHERE u.email=? AND u.role=?',(email,role)).fetchone()
-  if not u or not hmac.compare_digest(u['code_hash'],hashlib.sha256(code.encode()).hexdigest()):abort(403)
-  if c.execute('SELECT 1 FROM profiles WHERE user_id=? AND blocked=1',(u['id'],)).fetchone():abort(403)
+  u=c.execute('SELECT * FROM users WHERE email=? AND role=?',(email,role)).fetchone()
+  if not u or c.execute('SELECT 1 FROM profiles WHERE user_id=? AND blocked=1',(u['id'],)).fetchone():abort(403)
+ # Old one-time recovery keys remain valid for existing accounts only; never issue new ones.
+ if re.fullmatch(r'\d{6}',code): activation.verify(db,email,role,'recover','',code)
+ else:
+  with db() as c:
+   c.execute('BEGIN IMMEDIATE');row=c.execute('SELECT code_hash FROM account_recovery WHERE user_id=?',(u['id'],)).fetchone()
+   if not row or len(code)>128 or not hmac.compare_digest(row['code_hash'],hashlib.sha256(code.encode()).hexdigest()):abort(403)
+   c.execute('DELETE FROM account_recovery WHERE user_id=?',(u['id'],))
+ with db() as c:
   c.execute('UPDATE users SET password=? WHERE id=?',(generate_password_hash(password),u['id']))
-  new_code=recovery(c,u['id'])
-  session.clear();session.rotate()
-  with app.lock:
-   for sid,(_,data) in list(app.sessions.items()):
-    if data.get('uid')==u['id']:app.sessions.pop(sid,None)
- return jsonify(ok=True,recovery_code=new_code)
-@app.post('/recovery-code')
-def recovery_code():
- u=principal();pwd=request.form.get('password','')
- if not 8<=len(pwd)<=128:abort(400)
- with db() as c:
-  row=c.execute('SELECT password FROM users WHERE id=?',(u['id'],)).fetchone()
-  if not check_password_hash(row['password'],pwd):abort(403)
-  return jsonify(ok=True,recovery_code=recovery(c,u['id']))
+  c.execute('DELETE FROM account_recovery WHERE user_id=?',(u['id'],))
+ revoke(u['id']);return jsonify(ok=True)
 @app.route('/rides',methods=['GET','POST'])
 def rides():
  u=principal(); uid=u['id']; role=u['role']
@@ -98,6 +117,29 @@ def change(i,action):
   if not r.rowcount: abort(409)
   if action=='finish': c.execute('DELETE FROM ride_positions WHERE ride_id=?',(i,))
  return jsonify(ok=True)
+with db() as c:
+ c.execute('CREATE TABLE IF NOT EXISTS ride_ratings(ride_id INTEGER NOT NULL, author INTEGER NOT NULL, recipient INTEGER NOT NULL, stars INTEGER NOT NULL CHECK(stars BETWEEN 1 AND 5), PRIMARY KEY(ride_id,author))')
+@app.route('/ratings/<int:i>',methods=['GET','POST'])
+def ratings(i):
+ u=principal();uid=u['id']
+ with db() as c:
+  r=c.execute("SELECT passenger,driver FROM rides WHERE id=? AND status='finished' AND (passenger=? OR driver=?)",(i,uid,uid)).fetchone()
+  if not r or r['driver'] is None:abort(403)
+  if request.method=='POST':
+   try: stars=int(request.form.get('stars',''))
+   except ValueError:abort(400)
+   if not 1<=stars<=5:abort(400)
+   try: c.execute('INSERT INTO ride_ratings VALUES (?,?,?,?)',(i,uid,r['driver'] if uid==r['passenger'] else r['passenger'],stars))
+   except sqlite3.IntegrityError:abort(409)
+   return jsonify(ok=True)
+  row=c.execute('SELECT stars FROM ride_ratings WHERE ride_id=? AND author=?',(i,uid)).fetchone()
+  return jsonify(stars=row['stars'] if row else None)
+@app.get('/ratings/me')
+def my_rating():
+ u=principal()
+ with db() as c:
+  row=c.execute('SELECT count(*) AS count,avg(stars) AS average FROM ride_ratings WHERE recipient=?',(u['id'],)).fetchone()
+  return jsonify(count=row['count'],average=row['average'])
 with db() as c:
  c.execute('CREATE TABLE IF NOT EXISTS ride_messages(id INTEGER PRIMARY KEY, ride_id INTEGER NOT NULL, sender INTEGER NOT NULL, body TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)')
 @app.route('/chat/<int:i>',methods=['GET','POST'])

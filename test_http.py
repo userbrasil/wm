@@ -16,8 +16,11 @@ with tempfile.TemporaryDirectory() as folder:
     env['UZAR_ADMIN_EMAIL']='admin@example.invalid'
     env['UZAR_ADMIN_PASSWORD']='local-admin-test-long'
     env['UZAR_ADMIN_SETUP_CODE']='local-admin-setup-code-123456789'
+    env.update(UZAR_SMTP_HOST='test.invalid',UZAR_SMTP_USER='test',UZAR_SMTP_PASSWORD='test',UZAR_SMTP_FROM='test@example.invalid',UZAR_OTP_SECRET='local-secret-only-for-http-test-123456789',UZAR_TEST_MAIL=folder+'/mail.json')
     url = 'http://127.0.0.1:'+str(port)
-    proc = subprocess.Popen([sys.executable, 'app.py'], cwd=base, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    # The delivery adapter is replaced only in the isolated subprocess, never in production.
+    runner="import activation,os,json; from pathlib import Path; activation.send=lambda email,purpose,code:Path(os.environ['UZAR_TEST_MAIL']).write_text(json.dumps({'email':email,'purpose':purpose,'code':code})); from app import app; app.run('127.0.0.1',int(os.environ['PORT']))"
+    proc = subprocess.Popen([sys.executable, '-c', runner], cwd=base, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     def client():
         return build_opener(HTTPCookieProcessor(http.cookiejar.CookieJar()))
     a,b,c,admin = client(),client(),client(),client()
@@ -52,8 +55,23 @@ with tempfile.TemporaryDirectory() as folder:
         assert 'UZAR Carro' in call(client(),'/motorista')
         assert 'UZAR Moto' in call(client(),'/motociclista')
         assert call(client(),'/rides', expected=401) == {}
-        for opener, role in ((a,'passenger'),(b,'driver'),(c,'moto')):
-            assert call(opener,'/register',{'email':role+'@example.invalid','password':'localtest123','confirm':'localtest123','role':role})['ok']
+        def request_code(opener, email, role, purpose, phone='', admin_code=False):
+            result=call(opener,'/admin/activation/request' if admin_code else '/activation/request',{'email':email,'role':role,'purpose':purpose,'phone':phone})
+            assert result=={'ok':True}  # no code or secret in the HTTP response
+            message=json.loads(Path(env['UZAR_TEST_MAIL']).read_text())
+            assert message['email']==email and message['purpose']==purpose and len(message['code'])==6
+            return message['code']
+        for index,(opener, role) in enumerate(((a,'passenger'),(b,'driver'),(c,'moto'))):
+            phone='2198888000'+str(index)
+            data={'email':role+'@example.invalid','password':'localtest123','confirm':'localtest123','role':role,'phone':phone,'name':'Pessoa fictícia'}
+            call(opener,'/register',{**data,'code':'123456'},403)
+            code=request_code(opener,data['email'],role,'register',phone)
+            call(opener,'/activation/request',{'email':data['email'],'role':role,'purpose':'register','phone':phone},429)
+            wrong='000000' if code!='000000' else '111111'
+            call(opener,'/register',{**data,'code':wrong},403)
+            assert call(opener,'/register',{**data,'code':code})=={'ok':True}
+            call(opener,'/register',{**data,'code':code},403)
+            assert call(client(),'/login',{'login':phone,'password':'localtest123','role':role})['ok']
         assert 'Central UZAR' in call(admin,'/admin')
         same_device=client()
         for role in ('passenger','driver','moto'):
@@ -67,18 +85,23 @@ with tempfile.TemporaryDirectory() as folder:
         assert call(same_device,'/me',role='driver')['role']=='driver'
         call(same_device,'/me',expected=401,role='moto')
         call(client(),'/login',{'email':'unknown@example.invalid','password':'localtest123','role':'passenger'},403)
-        code=call(a,'/recovery-code',{'password':'localtest123'})['recovery_code']
+        code=request_code(a,'passenger@example.invalid','passenger','recover')
         call(a,'/recover',{'email':'passenger@example.invalid','role':'passenger','password':'localtest456','confirm':'localtest456','code':code})
         call(a,'/me',expected=401)
         call(a,'/login',{'email':'passenger@example.invalid','role':'passenger','password':'localtest456'})
         call(client(),'/recover',{'email':'passenger@example.invalid','role':'passenger','password':'localtest789','confirm':'localtest789','code':code},403)
         call(a,'/admin/users',expected=401)
         call(admin,'/admin/login',{'email':'admin@example.invalid','password':'incorrect'},403)
-        assert call(admin,'/admin/setup',{'email':'admin@example.invalid','code':'local-admin-setup-code-123456789','password':'new-admin-password','confirm':'new-admin-password'})['ok']
+        admin_code=request_code(admin,'admin@example.invalid','admin','register',admin_code=True)
+        assert call(admin,'/admin/setup',{'email':'admin@example.invalid','code':admin_code,'password':'new-admin-password','confirm':'new-admin-password'})['ok']
         call(admin,'/logout',{})
         call(admin,'/admin/login',{'email':'admin@example.invalid','password':'local-admin-test-long'},403)
         assert call(admin,'/admin/login',{'email':'admin@example.invalid','password':'new-admin-password'})['ok']
-        call(admin,'/admin/setup',{'email':'admin@example.invalid','code':'local-admin-setup-code-123456789','password':'new-admin-password','confirm':'new-admin-password'},409)
+        call(admin,'/admin/setup',{'email':'admin@example.invalid','code':admin_code,'password':'new-admin-password','confirm':'new-admin-password'},403)
+        admin_code=request_code(admin,'admin@example.invalid','admin','recover',admin_code=True)
+        assert call(admin,'/admin/recover',{'email':'admin@example.invalid','code':admin_code,'password':'reset-admin-password','confirm':'reset-admin-password'})['ok']
+        call(admin,'/admin/users',expected=401)
+        assert call(admin,'/admin/login',{'email':'admin@example.invalid','password':'reset-admin-password'})['ok']
         call(b,'/profile',{'name':'Motorista exemplo','vehicle':'Carro exemplo','plate':'ABC1D23','contact1':'Contato de teste'})
         call(c,'/profile',{'name':'Moto exemplo','vehicle':'Moto exemplo','plate':'XYZ1D44'})
         driver = call(b,'/me')['id']
@@ -134,6 +157,12 @@ with tempfile.TemporaryDirectory() as folder:
         call(b,'/location/'+str(ride),{'lat':'-22.0','lon':'-43.0','consent':'yes'},403)
         call(a,f'/chat/{ride}',expected=403)
         assert call(a,'/rides')[0]['status']=='finished'
+        assert call(a,f'/ratings/{ride}',{'stars':'5'})['ok']
+        call(a,f'/ratings/{ride}',{'stars':'4'},409)
+        call(c,f'/ratings/{ride}',{'stars':'5'},403)
+        assert call(b,'/ratings/me')=={'count':1,'average':5.0}
+        assert call(b,f'/ratings/{ride}',{'stars':'4'})['ok']
+        assert call(a,'/ratings/me')=={'count':1,'average':4.0}
         assert call(c,'/rides')==[]
         call(a,f'/checkout/{ride}',{},503)
         call(c,f'/checkout/{ride}',{},404)

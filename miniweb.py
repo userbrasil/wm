@@ -58,7 +58,7 @@ class Flask:
      if n<0 or n>65536:abort(413)
      if self.command=='POST' and self.headers.get('Sec-Fetch-Site')=='cross-site':abort(403)
      path=urlsplit(self.path).path
-     if self.command=='POST' and path in ('/account','/register','/login','/recover','/admin/login','/admin/setup'):
+     if self.command=='POST' and path in ('/account','/register','/login','/recover','/admin/login','/admin/setup','/activation/request','/admin/activation/request','/admin/recover'):
       with app.lock:
        key=(self.client_address[0],path)
        for k,v in list(app.attempts.items()):
