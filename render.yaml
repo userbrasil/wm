@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: uzar-validacao
+    runtime: python
+    plan: free
+    buildCommand: python -m py_compile app.py miniweb.py controls.py geo.py finance.py
+    startCommand: python app.py
+    healthCheckPath: /health
+    envVars:
+      - key: COOKIE_SECURE
+        value: "1"
