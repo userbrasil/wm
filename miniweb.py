@@ -62,7 +62,7 @@ class Flask:
        if count>=30:abort(429)
        app.attempts[key]=(deadline,count+1)
      if self.command=='POST' and self.headers.get('Origin') and urlsplit(self.headers['Origin']).netloc!=self.headers.get('Host'):abort(403)
-     form={k:v[0] for k,v in parse_qs(self.rfile.read(n).decode()).items()};ctx.set({'request':SimpleNamespace(form=form,method=self.command),'session':sess,'rotate':False})
+     form={k:v[0] for k,v in parse_qs(self.rfile.read(n).decode()).items()};args={k:v[0] for k,v in parse_qs(urlsplit(self.path).query).items() if len(v)==1};ctx.set({'request':SimpleNamespace(form=form,method=self.command,args=args,headers=self.headers),'session':sess,'rotate':False})
      for pat,methods,f in app.routes:
       m=pat.fullmatch(urlsplit(self.path).path)
       if m and self.command in methods:
