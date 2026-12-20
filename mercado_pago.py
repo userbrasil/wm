@@ -11,7 +11,11 @@ class MPError(Exception):
     pass
 
 def enabled():
-    return os.getenv('UZAR_MP_TEST') == '1' and os.getenv('MP_ACCESS_TOKEN','').startswith('TEST-')
+    # O Checkout Pro Orders usa APP_USR inclusive em Teste, por isso
+    # exige variável exclusiva e confirma ORDTST antes de liberar o link.
+    return (os.getenv('UZAR_MP_TEST') == '1'
+            and os.getenv('MP_TEST_ACCESS_TOKEN','').startswith(('APP_USR-','TEST-'))
+            and bool(os.getenv('MP_TEST_BUYER_EMAIL')))
 
 def amount(cents):
     if type(cents) is not int or cents <= 0:
@@ -22,13 +26,14 @@ def payload(reference, cents):
     price = amount(cents)
     return dict(type='online', processing_mode='manual', total_amount=price,
                 external_reference=reference,
+                payer={'email':os.getenv('MP_TEST_BUYER_EMAIL','')},
                 items=[dict(title='Corrida UZAR', quantity=1, unit_price=price)])
 
 def call(method, order_id=None, body=None, key=None):
     if not enabled():
         raise MPError('Checkout de teste indisponível')
     url = API + ('/' + quote(order_id, safe='') if order_id else '')
-    headers={'Authorization':'Bearer '+os.environ['MP_ACCESS_TOKEN'],
+    headers={'Authorization':'Bearer '+os.environ['MP_TEST_ACCESS_TOKEN'],
              'Accept':'application/json','Content-Type':'application/json'}
     if key:
         headers['X-Idempotency-Key']=key
@@ -46,13 +51,13 @@ def call(method, order_id=None, body=None, key=None):
 def valid_url(url):
     try:
         p=urlsplit(url)
-        return p.scheme=='https' and p.hostname=='www.mercadopago.com.br' and p.port in (None,443)
+        return p.scheme=='https' and p.hostname=='www.mercadopago.com.br' and p.port in (None,443) and not p.username and not p.password and p.path.startswith('/checkout/')
     except (ValueError, TypeError):
         return False
 
 def matches(order, order_id, ref, cents):
     try:
-        return (order['id']==order_id and order['external_reference']==ref
+        return (str(order_id).startswith('ORDTST') and order['id']==order_id and order['external_reference']==ref
                 and order['currency']=='BRL' and Decimal(order['total_amount'])==Decimal(amount(cents)))
     except (KeyError, TypeError, InvalidOperation, ValueError):
         return False

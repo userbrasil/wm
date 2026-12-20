@@ -1,4 +1,4 @@
-import os, sqlite3, secrets, json, urllib.request
+import os, sqlite3, secrets, json, urllib.request, re, hashlib, hmac
 from miniweb import Flask, request, session, jsonify, render_template_string, abort
 from miniweb import generate_password_hash, check_password_hash
 from pathlib import Path
@@ -11,20 +11,62 @@ with db() as c:
  c.executescript('CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY,email TEXT UNIQUE,password TEXT,role TEXT); CREATE TABLE IF NOT EXISTS rides(id INTEGER PRIMARY KEY, passenger INTEGER, driver INTEGER, origin TEXT,destination TEXT,price INTEGER,status TEXT,kind TEXT,method TEXT);')
 principal=install(app,db)
 consume_quote=install_geo(app,db,principal)
+with db() as c:
+ c.execute('CREATE TABLE IF NOT EXISTS account_recovery(user_id INTEGER PRIMARY KEY, code_hash TEXT NOT NULL)')
+def credentials(d):
+ email=d.get('email','').strip().lower(); password=d.get('password',''); role=d.get('role','passenger')
+ if role not in ('passenger','driver','moto') or not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',email) or len(email)>254 or not 8<=len(password)<=128: abort(400)
+ return email,password,role
+def signin(u):
+ session.clear();session.rotate();session['uid']=u['id'];session['role']=u['role']
+def recovery(c,uid):
+ code=secrets.token_urlsafe(24); digest=hashlib.sha256(code.encode()).hexdigest()
+ c.execute('INSERT OR REPLACE INTO account_recovery VALUES (?,?)',(uid,digest));return code
+@app.post('/register')
+def register():
+ d=request.form; email,password,role=credentials(d)
+ if password!=d.get('confirm'):abort(400)
+ with db() as c:
+  try: cur=c.execute('INSERT INTO users(email,password,role) VALUES(?,?,?)',(email,generate_password_hash(password),role))
+  except sqlite3.IntegrityError:abort(409)
+  uid=cur.lastrowid;code=recovery(c,uid); signin({'id':uid,'role':role})
+ return jsonify(ok=True,recovery_code=code)
 @app.post('/account')
+@app.post('/login')
 def account():
- d=request.form; email=d['email'].strip().lower(); password=d['password']; role=d.get('role','passenger')
- if role not in ('passenger','driver','moto') or len(password)<8: abort(400)
+ email,password,role=credentials(request.form)
  with db() as c:
   u=c.execute('SELECT * FROM users WHERE email=?',(email,)).fetchone()
-  if not u:
-   c.execute('INSERT INTO users(email,password,role) VALUES(?,?,?)',(email,generate_password_hash(password),role)); u=c.execute('SELECT * FROM users WHERE email=?',(email,)).fetchone()
-  if not check_password_hash(u['password'],password): abort(403)
-  if u['role']!=role: abort(403)
-  if c.execute('SELECT 1 FROM profiles WHERE user_id=? AND blocked=1',(u['id'],)).fetchone(): abort(403)
-  session.clear()
-  session['uid']=u['id']; session['role']=u['role']
+  if not u or not check_password_hash(u['password'],password) or u['role']!=role:abort(403)
+  if c.execute('SELECT 1 FROM profiles WHERE user_id=? AND blocked=1',(u['id'],)).fetchone():abort(403)
+  signin(u)
  return jsonify(ok=True)
+@app.post('/recover')
+def recover():
+ d=request.form; email,password,role=credentials(d)
+ if password!=d.get('confirm'):abort(400)
+ code=d.get('code','').strip()
+ if len(code)>128:abort(400)
+ with db() as c:
+  c.execute('BEGIN IMMEDIATE')
+  u=c.execute('SELECT u.*,r.code_hash FROM users u JOIN account_recovery r ON u.id=r.user_id WHERE u.email=? AND u.role=?',(email,role)).fetchone()
+  if not u or not hmac.compare_digest(u['code_hash'],hashlib.sha256(code.encode()).hexdigest()):abort(403)
+  if c.execute('SELECT 1 FROM profiles WHERE user_id=? AND blocked=1',(u['id'],)).fetchone():abort(403)
+  c.execute('UPDATE users SET password=? WHERE id=?',(generate_password_hash(password),u['id']))
+  new_code=recovery(c,u['id'])
+  session.clear();session.rotate()
+  with app.lock:
+   for sid,(_,data) in list(app.sessions.items()):
+    if data.get('uid')==u['id']:app.sessions.pop(sid,None)
+ return jsonify(ok=True,recovery_code=new_code)
+@app.post('/recovery-code')
+def recovery_code():
+ u=principal();pwd=request.form.get('password','')
+ if not 8<=len(pwd)<=128:abort(400)
+ with db() as c:
+  row=c.execute('SELECT password FROM users WHERE id=?',(u['id'],)).fetchone()
+  if not check_password_hash(row['password'],pwd):abort(403)
+  return jsonify(ok=True,recovery_code=recovery(c,u['id']))
 @app.route('/rides',methods=['GET','POST'])
 def rides():
  u=principal(); uid=u['id']; role=u['role']
@@ -77,6 +119,9 @@ def health():
   with db() as c: c.execute('SELECT id FROM rides LIMIT 1').fetchall()
  except sqlite3.Error: return jsonify(ok=False),503
  return jsonify(ok=True)
+@app.get('/passageiro')
+@app.get('/motorista')
+@app.get('/motociclista')
 @app.get('/')
 def home(): return render_template_string(Path(__file__).with_name('home.html').read_text())
 @app.get('/manifest.webmanifest')

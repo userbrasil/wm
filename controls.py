@@ -1,12 +1,13 @@
 """Extensões locais de controle operacional. Não integra serviços de emergência."""
 import hmac, json, os, re, math
 from pathlib import Path
-from miniweb import request, session, jsonify, render_template_string, abort
+from miniweb import request, session, jsonify, render_template_string, abort, generate_password_hash, check_password_hash
 def install(app, db):
  with db() as c:
   c.executescript("""
   CREATE TABLE IF NOT EXISTS profiles(user_id INTEGER PRIMARY KEY, name TEXT NOT NULL DEFAULT '', phone TEXT NOT NULL DEFAULT '', vehicle TEXT NOT NULL DEFAULT '', plate TEXT NOT NULL DEFAULT '', contacts TEXT NOT NULL DEFAULT '[]', review TEXT NOT NULL DEFAULT 'pending', blocked INTEGER NOT NULL DEFAULT 0);
   CREATE TABLE IF NOT EXISTS alerts(id INTEGER PRIMARY KEY,user_id INTEGER NOT NULL,lat REAL,lon REAL,note TEXT NOT NULL DEFAULT '',status TEXT NOT NULL DEFAULT 'open',created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+  CREATE TABLE IF NOT EXISTS admin_settings(id INTEGER PRIMARY KEY CHECK(id=1), password_hash TEXT NOT NULL);
   CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY,action TEXT NOT NULL,target TEXT NOT NULL,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
   """)
  def principal():
@@ -24,7 +25,7 @@ def install(app, db):
   p=principal(); p['contacts']=json.loads(p['contacts'] or '[]'); return jsonify(p)
  @app.post('/logout')
  def logout():
-  session.clear(); return jsonify(ok=True)
+  session.clear(); session.rotate(); return jsonify(ok=True)
  @app.post('/profile')
  def profile():
   u=principal(); d=request.form
@@ -44,14 +45,33 @@ def install(app, db):
  @app.get('/admin')
  def adminpage():
   return render_template_string(Path(__file__).with_name('admin.html').read_text())
+ @app.post('/admin/setup')
+ def adminsetup():
+  d=request.form; email=os.environ.get('UZAR_ADMIN_EMAIL','').strip().lower()
+  token=os.environ.get('UZAR_ADMIN_SETUP_CODE','')
+  password=d.get('password','')
+  if len(token)<24 or not email:abort(503)
+  if not 14<=len(password)<=128 or password!=d.get('confirm'):abort(400)
+  if not hmac.compare_digest(d.get('email','').strip().lower().encode(),email.encode()) or not hmac.compare_digest(d.get('code','').encode(),token.encode()):abort(403)
+  with db() as c:
+   c.execute('BEGIN IMMEDIATE')
+   if c.execute('SELECT 1 FROM admin_settings WHERE id=1').fetchone():abort(409)
+   c.execute('INSERT INTO admin_settings VALUES (1,?)',(generate_password_hash(password),))
+  session.clear();session.rotate();session['admin']=True
+  return jsonify(ok=True)
  @app.post('/admin/login')
  def adminlogin():
-  expected_email=os.environ.get('UZAR_ADMIN_EMAIL','')
+  expected_email=os.environ.get('UZAR_ADMIN_EMAIL','').strip().lower()
   expected_password=os.environ.get('UZAR_ADMIN_PASSWORD','')
-  if not expected_email or len(expected_password)<14: abort(503)
-  d=request.form
-  if not hmac.compare_digest(d.get('email','').strip().lower().encode(),expected_email.strip().lower().encode()) or not hmac.compare_digest(d.get('password','').encode(),expected_password.encode()): abort(403)
-  session.clear(); session['admin']=True
+  d=request.form; password=d.get('password','')
+  if not expected_email:abort(503)
+  if len(password)>128 or not hmac.compare_digest(d.get('email','').strip().lower().encode(),expected_email.encode()):abort(403)
+  with db() as c:
+   stored=c.execute('SELECT password_hash FROM admin_settings WHERE id=1').fetchone()
+  if stored:valid=check_password_hash(stored['password_hash'],password)
+  else:valid=len(expected_password)>=14 and hmac.compare_digest(password.encode(),expected_password.encode())
+  if not valid:abort(403)
+  session.clear();session.rotate();session['admin']=True
   return jsonify(ok=True)
  @app.get('/admin/users')
  def adminusers():

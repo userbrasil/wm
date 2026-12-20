@@ -41,3 +41,12 @@ O pacote contém configuração Railway, dependências e adaptador Checkout Pro 
 O Railway exige autenticação temporária, definida no servidor, e utiliza uma conta administrativa separada. Somente a rota de saúde e os arquivos estáticos de instalação são públicos. Não use documentos, dados pessoais nem corridas reais nesta versão.
 
 A interface agora registra um manifesto e service worker sem cache de dados privados, com ícones de 192 e 512 px. O botão Instalar UZAR abre a instalação nativa se o navegador permitir; em outros casos, mostra instruções do menu. A instalação física ainda precisa ser confirmada no celular.
+
+
+## Revisão de primeiro acesso
+- Rotas independentes: /passageiro, /motorista, /motociclista e /admin.
+- Cadastro explícito, senha confirmada, login separado e recuperação com código aleatório de uso único. E-mail não é verificado; envio de e-mail depende de integração futura.
+- Administração: a credencial antiga permanece até o primeiro acesso com código de ativação UZAR_ADMIN_SETUP_CODE (mínimo 24 caracteres), e-mail já autorizado e senha nova (mínimo 14 caracteres). O hash é salvo no banco e o código não pode ser usado de novo. Não armazenar código ou segredos no repositório.
+- UZAR_PREVIEW_REQUIRED=0 libera a página de validação sem uma segunda autenticação Basic; o login individual e a central protegida continuam obrigatórios. Não usar dados reais. 
+- Mercado Pago Orders: credencial de teste exclusiva MP_TEST_ACCESS_TOKEN e MP_TEST_BUYER_EMAIL, com UZAR_MP_TEST=1. O prefixo da chave APP_USR pode representar tanto teste como produção; apenas orders com identificador ORDTST são aceitas para redirecionamento e reconciliação de teste. Manter desativado até confirmação da credencial sandbox; repasse e cobrança real continuam não implementados.
+- Sessões rotacionadas e com expiração, limite de tentativas de acesso, proteção básica CSRF. Não é uma auditoria de segurança comercial.

@@ -13,6 +13,7 @@ with tempfile.TemporaryDirectory() as folder:
     env.pop('MP_ACCESS_TOKEN', None)
     env['UZAR_ADMIN_EMAIL']='admin@example.invalid'
     env['UZAR_ADMIN_PASSWORD']='local-admin-test-long'
+    env['UZAR_ADMIN_SETUP_CODE']='local-admin-setup-code-123456789'
     url = 'http://127.0.0.1:'+str(port)
     proc = subprocess.Popen([sys.executable, 'app.py'], cwd=base, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     def client():
@@ -38,11 +39,21 @@ with tempfile.TemporaryDirectory() as folder:
         assert call(client(),'/health') == {'ok':True}
         assert call(client(),'/rides', expected=401) == {}
         for opener, role in ((a,'passenger'),(b,'driver'),(c,'moto')):
-            assert call(opener,'/account',{'email':role+'@example.invalid','password':'localtest123','role':role})['ok']
+            assert call(opener,'/register',{'email':role+'@example.invalid','password':'localtest123','confirm':'localtest123','role':role})['ok']
         assert 'Central UZAR' in call(admin,'/admin')
+        call(client(),'/login',{'email':'unknown@example.invalid','password':'localtest123','role':'passenger'},403)
+        code=call(a,'/recovery-code',{'password':'localtest123'})['recovery_code']
+        call(a,'/recover',{'email':'passenger@example.invalid','role':'passenger','password':'localtest456','confirm':'localtest456','code':code})
+        call(a,'/me',expected=401)
+        call(a,'/login',{'email':'passenger@example.invalid','role':'passenger','password':'localtest456'})
+        call(client(),'/recover',{'email':'passenger@example.invalid','role':'passenger','password':'localtest789','confirm':'localtest789','code':code},403)
         call(a,'/admin/users',expected=401)
         call(admin,'/admin/login',{'email':'admin@example.invalid','password':'incorrect'},403)
-        assert call(admin,'/admin/login',{'email':'admin@example.invalid','password':'local-admin-test-long'})['ok']
+        assert call(admin,'/admin/setup',{'email':'admin@example.invalid','code':'local-admin-setup-code-123456789','password':'new-admin-password','confirm':'new-admin-password'})['ok']
+        call(admin,'/logout',{})
+        call(admin,'/admin/login',{'email':'admin@example.invalid','password':'local-admin-test-long'},403)
+        assert call(admin,'/admin/login',{'email':'admin@example.invalid','password':'new-admin-password'})['ok']
+        call(admin,'/admin/setup',{'email':'admin@example.invalid','code':'local-admin-setup-code-123456789','password':'new-admin-password','confirm':'new-admin-password'},409)
         call(b,'/profile',{'name':'Motorista exemplo','vehicle':'Carro exemplo','plate':'ABC1D23','contact1':'Contato de teste'})
         call(c,'/profile',{'name':'Moto exemplo','vehicle':'Moto exemplo','plate':'XYZ1D44'})
         driver = call(b,'/me')['id']
