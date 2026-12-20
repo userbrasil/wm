@@ -11,6 +11,8 @@ with socket.socket() as s:
 with tempfile.TemporaryDirectory() as folder:
     env = dict(os.environ, PORT=str(port), DB_PATH=folder+'/http.db', COOKIE_SECURE='0')
     env.pop('MP_ACCESS_TOKEN', None)
+    env.pop('MP_TEST_ACCESS_TOKEN', None)
+    env['UZAR_PREVIEW_REQUIRED']='0'
     env['UZAR_ADMIN_EMAIL']='admin@example.invalid'
     env['UZAR_ADMIN_PASSWORD']='local-admin-test-long'
     env['UZAR_ADMIN_SETUP_CODE']='local-admin-setup-code-123456789'
@@ -19,15 +21,15 @@ with tempfile.TemporaryDirectory() as folder:
     def client():
         return build_opener(HTTPCookieProcessor(http.cookiejar.CookieJar()))
     a,b,c,admin = client(),client(),client(),client()
-    def call(opener, path, data=None, expected=200):
-        req = Request(url+path, data=None if data is None else urlencode(data).encode(), method='GET' if data is None else 'POST')
+    def call(opener, path, data=None, expected=200, role=None):
+        req = Request(url+path, data=None if data is None else urlencode(data).encode(), method='GET' if data is None else 'POST',headers={'X-UZAR-Role':role} if role else {})
         try:
             with opener.open(req, timeout=4) as r:
                 code, body, kind = r.status, r.read(), r.headers.get('Content-Type','')
         except HTTPError as e:
             code, body, kind = e.code,e.read(),e.headers.get('Content-Type','')
         assert code == expected, (path, code, expected, body[:100])
-        return json.loads(body) if 'json' in kind else body.decode()
+        return json.loads(body) if 'json' in kind else (body if 'image/' in kind else body.decode())
     try:
         for _ in range(60):
             try:
@@ -37,10 +39,33 @@ with tempfile.TemporaryDirectory() as folder:
                 time.sleep(.1)
         else: raise RuntimeError('Servidor não iniciou')
         assert call(client(),'/health') == {'ok':True}
+        for slug,role,name in [('passageiro','passenger','UZAR Passageiro'),('moto','moto','UZAR Moto'),('carro','driver','UZAR Carro')]:
+            page=call(client(),'/'+slug+'/')
+            assert f'<title>{name}</title>' in page and f'data-app-role="{role}"' in page
+            assert f'href="/{slug}/manifest.webmanifest"' in page
+            manifest=call(client(),'/'+slug+'/manifest.webmanifest')
+            assert manifest['id']==manifest['start_url']==manifest['scope']=='/'+slug+'/'
+            assert manifest['name']==name
+            for icon in manifest['icons']:
+                assert call(client(),icon['src']).startswith(b'\x89PNG')
+        call(client(),'/invalid/manifest.webmanifest',expected=404)
+        assert 'UZAR Carro' in call(client(),'/motorista')
+        assert 'UZAR Moto' in call(client(),'/motociclista')
         assert call(client(),'/rides', expected=401) == {}
         for opener, role in ((a,'passenger'),(b,'driver'),(c,'moto')):
             assert call(opener,'/register',{'email':role+'@example.invalid','password':'localtest123','confirm':'localtest123','role':role})['ok']
         assert 'Central UZAR' in call(admin,'/admin')
+        same_device=client()
+        for role in ('passenger','driver','moto'):
+            creds={'email':role+'@example.invalid','password':'localtest123','role':role}
+            assert call(same_device,'/login',creds,role=role)['ok']
+        for role in ('passenger','driver','moto'):
+            assert call(same_device,'/me',role=role)['role']==role
+        call(same_device,'/login',{'email':'moto@example.invalid','password':'localtest123','role':'moto'},403,role='driver')
+        call(same_device,'/logout',{},role='moto')
+        assert call(same_device,'/me',role='passenger')['role']=='passenger'
+        assert call(same_device,'/me',role='driver')['role']=='driver'
+        call(same_device,'/me',expected=401,role='moto')
         call(client(),'/login',{'email':'unknown@example.invalid','password':'localtest123','role':'passenger'},403)
         code=call(a,'/recovery-code',{'password':'localtest123'})['recovery_code']
         call(a,'/recover',{'email':'passenger@example.invalid','role':'passenger','password':'localtest456','confirm':'localtest456','code':code})
@@ -128,9 +153,15 @@ with tempfile.TemporaryDirectory() as folder:
         call(b,f'/rides/{cancelled}/cancel',{},403)
         assert call(a,f'/rides/{cancelled}/cancel',{})['ok']
         assert next(x for x in call(a,'/rides') if x['id']==cancelled)['status']=='cancelled'
+        moto_ride=call(a,'/rides',{'origin':'Origem fictícia','destination':'Rua Albatroz (teste)','kind':'moto','method':'cash'})['id']
+        assert not any(x['id']==moto_ride for x in call(b,'/rides'))
+        assert any(x['id']==moto_ride for x in call(c,'/rides'))
+        for action in ('accept','start','finish'):
+            assert call(c,f'/rides/{moto_ride}/{action}',{})['ok']
+        assert next(x for x in call(a,'/rides') if x['id']==moto_ride)['status']=='finished'
         call(a,'/logout',{})
         call(a,'/rides',expected=401)
-        print('PASS: perfil, central, corrida, cotação por distância em linha reta, GPS autorizado por corrida, SOS interno e pagamento indisponível.')
+        print('PASS: três manifestos/ícones, isolamento das sessões, perfil, central, corridas de carro e moto, cotação em linha reta, GPS autorizado, SOS interno e bloqueio de pagamento não configurado.')
     finally:
         proc.terminate()
         proc.wait(timeout=5)

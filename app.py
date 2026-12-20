@@ -15,6 +15,7 @@ with db() as c:
  c.execute('CREATE TABLE IF NOT EXISTS account_recovery(user_id INTEGER PRIMARY KEY, code_hash TEXT NOT NULL)')
 def credentials(d):
  email=d.get('email','').strip().lower(); password=d.get('password',''); role=d.get('role','passenger')
+ if getattr(request,'app_role',None) and request.app_role!=role: abort(403)
  if role not in ('passenger','driver','moto') or not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',email) or len(email)>254 or not 8<=len(password)<=128: abort(400)
  return email,password,role
 def signin(u):
@@ -122,13 +123,44 @@ def health():
   with db() as c: c.execute('SELECT id FROM rides LIMIT 1').fetchall()
  except sqlite3.Error: return jsonify(ok=False),503
  return jsonify(ok=True)
-@app.get('/passageiro')
-@app.get('/motorista')
-@app.get('/motociclista')
+APP_PROFILES={'passageiro':('passenger','UZAR Passageiro'),'moto':('moto','UZAR Moto'),'carro':('driver','UZAR Carro')}
+def profile_page(slug=None):
+ role,name=APP_PROFILES[slug] if slug else ('','UZAR Mobilidade')
+ prefix='/'+slug if slug else ''
+ return render_template_string(Path(__file__).with_name('home.html').read_text()
+      .replace('__APP_NAME__',name).replace('__APP_ROLE__',role).replace('__APP_PREFIX__',prefix))
 @app.get('/')
-def home(): return render_template_string(Path(__file__).with_name('home.html').read_text())
+def home(): return profile_page()
+@app.get('/passageiro')
+@app.get('/passageiro/')
+def passenger_page(): return profile_page('passageiro')
+@app.get('/motorista')
+@app.get('/motorista/')
+@app.get('/carro')
+@app.get('/carro/')
+def driver_page(): return profile_page('carro')
+@app.get('/motociclista')
+@app.get('/motociclista/')
+@app.get('/moto')
+@app.get('/moto/')
+def moto_page(): return profile_page('moto')
 @app.get('/manifest.webmanifest')
 def webmanifest(): return ('asset','application/manifest+json',Path(__file__).with_name('manifest.webmanifest').read_bytes())
+@app.get('/<slug>/manifest.webmanifest')
+def individual_manifest(slug):
+ if slug not in APP_PROFILES: abort(404)
+ _,name=APP_PROFILES[slug]
+ prefix='/'+slug+'/'
+ manifest=json.loads(Path(__file__).with_name('manifest.webmanifest').read_text())
+ manifest.update(id=prefix,name=name,short_name=name,start_url=prefix,scope=prefix)
+ for icon in manifest['icons']: icon['src']=prefix+icon['src'].lstrip('/')
+ return ('asset','application/manifest+json',json.dumps(manifest,ensure_ascii=False).encode())
+@app.get('/<slug>/icon-192.png')
+@app.get('/<slug>/icon-512.png')
+def individual_icon(slug):
+ if slug not in APP_PROFILES: abort(404)
+ filename=request.path.rsplit('/',1)[-1]
+ return ('asset','image/png',Path(__file__).with_name(filename).read_bytes())
 @app.get('/sw.js')
 def sw(): return ('asset','application/javascript; charset=utf-8',Path(__file__).with_name('sw.js').read_bytes())
 @app.get('/icon-192.png')

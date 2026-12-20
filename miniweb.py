@@ -34,19 +34,24 @@ class Flask:
    def handle_req(self):
     # A hospedagem permanece restrita à validação até auditoria de produção.
     if os.getenv('UZAR_PREVIEW_REQUIRED', '1' if os.getenv('RAILWAY_ENVIRONMENT_ID') else '0')=='1':
-     if urlsplit(self.path).path not in ('/health','/manifest.webmanifest','/sw.js','/icon-192.png','/icon-512.png'):
+     if urlsplit(self.path).path not in ('/health','/manifest.webmanifest','/sw.js','/icon-192.png','/icon-512.png') and not re.fullmatch(r'/(passageiro|carro|moto)/(manifest\.webmanifest|icon-(192|512)\.png)',urlsplit(self.path).path):
       pwd=os.getenv('UZAR_PREVIEW_PASSWORD','')
       expected='Basic '+base64.b64encode(('uzar:'+pwd).encode()).decode()
       received=self.headers.get('Authorization','')
       if len(pwd)<16 or not hmac.compare_digest(received.encode(),expected.encode()):
        self.send_response(401);self.send_header('WWW-Authenticate','Basic realm="UZAR - acesso autorizado", charset="UTF-8"');self.send_header('Cache-Control','no-store');self.send_header('Content-Length','0');self.end_headers();return
     from types import SimpleNamespace
-    cookie=SimpleCookie(self.headers.get('Cookie',''));sid=cookie['sid'].value if 'sid' in cookie else ''
+    app_role=self.headers.get('X-UZAR-Role')
+    if app_role not in ('passenger','driver','moto'): app_role=None
+    cookie_name='sid_'+app_role if app_role else 'sid'
+    cookie=SimpleCookie(self.headers.get('Cookie',''));sid=cookie[cookie_name].value if cookie_name in cookie else ''
     now=time.monotonic()
     with app.lock:
      for k,v in list(app.sessions.items()):
       if v[0]<now: app.sessions.pop(k,None)
-     old=app.sessions.get(sid);sid=sid if old else secrets.token_urlsafe(32);sess=old[1] if old else {}
+     old=app.sessions.get(sid)
+     if old and app_role and old[1].get('role')!=app_role: old=None
+     sid=sid if old else secrets.token_urlsafe(32);sess=old[1] if old else {}
     status=200;typ='application/json';data=b''
     try:
      n=int(self.headers.get('Content-Length','0'))
@@ -62,7 +67,7 @@ class Flask:
        if count>=30:abort(429)
        app.attempts[key]=(deadline,count+1)
      if self.command=='POST' and self.headers.get('Origin') and urlsplit(self.headers['Origin']).netloc!=self.headers.get('Host'):abort(403)
-     form={k:v[0] for k,v in parse_qs(self.rfile.read(n).decode()).items()};args={k:v[0] for k,v in parse_qs(urlsplit(self.path).query).items() if len(v)==1};ctx.set({'request':SimpleNamespace(form=form,method=self.command,args=args,headers=self.headers),'session':sess,'rotate':False})
+     form={k:v[0] for k,v in parse_qs(self.rfile.read(n).decode()).items()};args={k:v[0] for k,v in parse_qs(urlsplit(self.path).query).items() if len(v)==1};ctx.set({'request':SimpleNamespace(form=form,method=self.command,args=args,headers=self.headers,path=path,app_role=app_role),'session':sess,'rotate':False})
      for pat,methods,f in app.routes:
       m=pat.fullmatch(urlsplit(self.path).path)
       if m and self.command in methods:
@@ -82,5 +87,5 @@ class Flask:
       if len(app.sessions)>=10000 and sid not in app.sessions:app.sessions.pop(next(iter(app.sessions)))
       app.sessions[sid]=(now+43200,sess)
      else:app.sessions.pop(sid,None)
-    self.send_response(status);self.send_header('Content-Type',typ);self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.send_header('Referrer-Policy','no-referrer');self.send_header('X-Frame-Options','DENY');self.send_header('Set-Cookie','sid='+sid+'; Path=/; HttpOnly; SameSite=Strict'+('; Secure' if os.getenv('COOKIE_SECURE')=='1' else ''));self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data)
+    self.send_response(status);self.send_header('Content-Type',typ);self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.send_header('Referrer-Policy','no-referrer');self.send_header('X-Frame-Options','DENY');self.send_header('Set-Cookie',cookie_name+'='+sid+'; Path=/; HttpOnly; SameSite=Strict'+('; Secure' if os.getenv('COOKIE_SECURE')=='1' else ''));self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data)
   ThreadingHTTPServer((host,port),Handler).serve_forever()
