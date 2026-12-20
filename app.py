@@ -82,13 +82,16 @@ def rides():
    r=c.execute('INSERT INTO rides(passenger,origin,destination,price,status,kind,method) VALUES(?,?,?,?,?,?,?)',(uid,origin,destination,price,'requested',kind,method)); ride_id=r.lastrowid
    if q: c.execute('INSERT INTO ride_geometry VALUES (?,?,?,?,?,?,?)',(ride_id,q['olat'],q['olon'],q['dlat'],q['dlon'],q['km'],'straight_line'))
    return jsonify(id=ride_id,price=price,source='straight_line' if q else 'fixed_provisional')
-  rows=c.execute("SELECT rides.*,ride_geometry.km,COALESCE(ride_geometry.source,'fixed_provisional') as source FROM rides LEFT JOIN ride_geometry ON ride_geometry.ride_id=rides.id WHERE passenger=? OR driver=? OR (kind=? AND status=? AND ?=?)",(uid,uid,role,'requested',u['review'],'approved')).fetchall(); return jsonify([dict(r) for r in rows])
+  rows=c.execute("SELECT rides.*,ride_geometry.km,CASE WHEN rides.passenger=? OR rides.driver=? THEN ride_geometry.olat END AS olat,CASE WHEN rides.passenger=? OR rides.driver=? THEN ride_geometry.olon END AS olon,CASE WHEN rides.passenger=? OR rides.driver=? THEN ride_geometry.dlat END AS dlat,CASE WHEN rides.passenger=? OR rides.driver=? THEN ride_geometry.dlon END AS dlon,COALESCE(ride_geometry.source,'fixed_provisional') as source FROM rides LEFT JOIN ride_geometry ON ride_geometry.ride_id=rides.id WHERE passenger=? OR driver=? OR (kind=? AND status=? AND ?=?)",(uid,uid,uid,uid,uid,uid,uid,uid,uid,uid,role,'requested',u['review'],'approved')).fetchall(); return jsonify([dict(r) for r in rows])
 @app.post('/rides/<int:i>/<action>')
 def change(i,action):
  u=principal(); uid=u['id']; role=u['role']
  with db() as c:
   if action=='accept' and (role not in ('driver','moto') or u['review']!='approved'): abort(403)
   if action=='accept': r=c.execute("UPDATE rides SET driver=?,status='accepted' WHERE id=? AND status='requested' AND kind=?",(uid,i,role))
+  elif action=='cancel':
+   if role!='passenger': abort(403)
+   r=c.execute("UPDATE rides SET status='cancelled' WHERE id=? AND passenger=? AND status='requested'",(i,uid))
   elif action in ('start','finish'): r=c.execute('UPDATE rides SET status=? WHERE id=? AND driver=? AND status=?',('running' if action=='start' else 'finished',i,uid,'accepted' if action=='start' else 'running'))
   else: abort(400)
   if not r.rowcount: abort(409)
