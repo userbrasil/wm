@@ -60,6 +60,13 @@ with tempfile.TemporaryDirectory() as folder:
         moto = call(c,'/me')['id']
         assert call(b,'/me')['review']=='pending'
         assert len(call(admin,'/admin/users'))==3
+        assert call(admin,'/admin/finance')['real_enabled'] is False
+        assert call(admin,'/admin/finance')['entries']==[]
+        call(a,'/admin/finance',expected=401)
+        call(a,'/admin/finance/simulate',{'amount':'12.59','rate':'20'},401)
+        assert call(admin,'/admin/finance/simulate',{'amount':'12.59','rate':'20'})=={'gross':1259,'commission':252,'driver':1007,'simulation':True,'transferred':False}
+        call(admin,'/admin/finance/simulate',{'amount':'12.59','rate':'120'},400)
+        call(a,'/payments/webhook',{},503)
         quote_data={'origin':'Local A','destination':'Local B','kind':'driver','olat':'-22.0','olon':'-43.0','dlat':'-22.03','dlon':'-43.02'}
         call(b,'/quote',quote_data,403)
         quote=call(a,'/quote',quote_data)
