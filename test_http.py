@@ -76,9 +76,13 @@ with tempfile.TemporaryDirectory() as folder:
         assert call(admin,f'/admin/user/{moto}/approve',{})['ok']
         assert call(b,'/me')['review']=='approved'
         assert len(call(b,'/rides'))==1
+        assert call(b,'/rides')[0]['olat'] is None
+        assert call(a,'/rides')[0]['olat']==-22.0
         call(c,f'/rides/{ride}/accept',{},409)
         call(b,f'/rides/{ride}/start',{},409)
         assert call(b,f'/rides/{ride}/accept',{})['ok']
+        assert call(b,'/rides')[0]['olat']==-22.0
+        call(a,f'/rides/{ride}/cancel',{},409)
         assert call(a,f'/chat/{ride}',{'body':'Estou chegando'})['ok']
         assert call(b,f'/chat/{ride}')[0]['body']=='Estou chegando'
         assert call(b,f'/chat/{ride}',{'body':'Entendido'})['ok']
@@ -113,6 +117,10 @@ with tempfile.TemporaryDirectory() as folder:
         assert call(b,'/me')['id']==driver
         call(b,'/profile',{'name':'Motorista exemplo','vehicle':'Outro carro','plate':'QAZ1D99'})
         assert call(b,'/me')['review']=='pending'
+        cancelled=call(a,'/rides',{'origin':'A','destination':'B','kind':'driver','method':'cash'})['id']
+        call(b,f'/rides/{cancelled}/cancel',{},403)
+        assert call(a,f'/rides/{cancelled}/cancel',{})['ok']
+        assert next(x for x in call(a,'/rides') if x['id']==cancelled)['status']=='cancelled'
         call(a,'/logout',{})
         call(a,'/rides',expected=401)
         print('PASS: perfil, central, corrida, cotação por distância em linha reta, GPS autorizado por corrida, SOS interno e pagamento indisponível.')
