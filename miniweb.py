@@ -33,7 +33,7 @@ class Flask:
    def handle_req(self):
     # A hospedagem permanece restrita à validação até auditoria de produção.
     if os.getenv('RAILWAY_ENVIRONMENT_ID') or os.getenv('UZAR_PREVIEW_REQUIRED')=='1':
-     if urlsplit(self.path).path != '/health':
+     if urlsplit(self.path).path not in ('/health','/manifest.webmanifest','/sw.js','/icon-192.png','/icon-512.png'):
       pwd=os.getenv('UZAR_PREVIEW_PASSWORD','')
       expected='Basic '+base64.b64encode(('uzar:'+pwd).encode()).decode()
       received=self.headers.get('Authorization','')
@@ -53,7 +53,8 @@ class Flask:
        r=f(**{k:int(v) if k=='i' else v for k,v in m.groupdict().items()});break
      else:abort(404)
      if isinstance(r,tuple) and isinstance(r[-1],int):r,status=r
-     if isinstance(r,tuple):data=json.dumps(r[1],ensure_ascii=False).encode()
+     if isinstance(r,tuple) and r[0]=='asset':typ,data=r[1],r[2]
+     elif isinstance(r,tuple):data=json.dumps(r[1],ensure_ascii=False).encode()
      else:typ='text/html; charset=utf-8';data=r.encode()
     except Error as e:status=e.args[0];data=b'{}'
     except (KeyError,ValueError):status=400;data=b'{}'

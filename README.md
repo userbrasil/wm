@@ -35,4 +35,9 @@ Atualização: testes HTTP e financeiros locais aprovados; rota /health verifica
 Chat interno: mensagens persistentes por corrida ativa, acesso restrito aos participantes, atualização manual. Teste HTTP local de envio, leitura, bloqueio de terceiros e encerramento aprovado. Retenção de mensagens e validação visual em produção ainda pendentes.
 
 ## Retomada Railway e integração de teste
-O pacote contém configuração Railway, dependências e adaptador Checkout Pro Orders. Checkout de teste requer UZAR_MP_TEST=1 e MP_ACCESS_TOKEN com prefixo TEST-; não inserir segredo no ZIP ou no repositório. Não permite credenciais de produção. A confirmação consulta a API do Mercado Pago no servidor e compara referência, moeda, valor e estado. Não há confirmação de comunicação com o provedor, webhook ou repasse real. Testes unitários e fluxo HTTP local passaram sem rede. STATUS_PRODUCAO.md é o registro atualizado e prevalece sobre notas históricas acima.
+O pacote contém configuração Railway, dependências e adaptador Checkout Pro Orders. Checkout de teste requer UZAR_MP_TEST=1 e MP_ACCESS_TOKEN com prefixo TEST-; não inserir segredo no ZIP ou no repositório. Não permite credenciais de produção. A confirmação consulta a API do Mercado Pago no servidor e compara referência, moeda, valor e estado. Não há confirmação de comunicação com o provedor, webhook ou repasse real. Testes unitários e fluxo HTTP local passaram sem rede. As notas de implantação atualizadas abaixo prevalecem sobre as notas históricas acima.
+
+## Acesso publicado de validação
+O Railway exige autenticação temporária, definida no servidor, e utiliza uma conta administrativa separada. Somente a rota de saúde e os arquivos estáticos de instalação são públicos. Não use documentos, dados pessoais nem corridas reais nesta versão.
+
+A interface agora registra um manifesto e service worker sem cache de dados privados, com ícones de 192 e 512 px. O botão Instalar UZAR abre a instalação nativa se o navegador permitir; em outros casos, mostra instruções do menu. A instalação física ainda precisa ser confirmada no celular.
