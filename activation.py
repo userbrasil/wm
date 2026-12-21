@@ -1,5 +1,7 @@
 """Códigos individuais de ativação/recuperação, enviados exclusivamente ao e-mail."""
-import hashlib, hmac, os, re, secrets, smtplib, ssl, time
+import hashlib, hmac, json, os, re, secrets, smtplib, ssl, time
+from urllib.request import Request, urlopen
+from urllib.error import URLError
 from email.message import EmailMessage
 from miniweb import abort
 
@@ -17,14 +19,39 @@ def normalize_phone(value):
     if not re.fullmatch(r'55[1-9]\d[2-9]\d{7,8}', digits): abort(400)
     return '+' + digits
 
+def provider():
+    """Prefer HTTPS on hosting plans that block SMTP; never expose credentials."""
+    if len(os.getenv('UZAR_OTP_SECRET','')) < 32:
+        return None
+    if all(os.getenv(k) for k in ('UZAR_BREVO_API_KEY','UZAR_EMAIL_FROM')):
+        return 'brevo'
+    if all(os.getenv(k) for k in ('UZAR_SMTP_HOST','UZAR_SMTP_USER','UZAR_SMTP_PASSWORD','UZAR_SMTP_FROM')):
+        return 'smtp'
+    return None
+
 def configured():
-    return all(os.getenv(k) for k in ('UZAR_SMTP_HOST','UZAR_SMTP_USER','UZAR_SMTP_PASSWORD','UZAR_SMTP_FROM','UZAR_OTP_SECRET')) and len(os.environ['UZAR_OTP_SECRET']) >= 32
+    return provider() is not None
 
 def send(email, purpose, code):
+    subject = 'UZAR | ' + ('Ativação de acesso' if purpose == 'register' else 'Recuperação de senha')
+    body = ('Olá!\n\nUse o código abaixo para '+('ativar seu acesso ao UZAR' if purpose=='register' else 'redefinir sua senha do UZAR')
+            +'.\nEle vale por 10 minutos e só pode ser usado uma vez.\nNão compartilhe este código. Se não solicitou, ignore a mensagem.\n\nCódigo de confirmação:\n'+code)
+    method=provider()
+    if method=='brevo':
+        payload={'sender':{'name':'UZAR Mobilidade','email':os.environ['UZAR_EMAIL_FROM']},'to':[{'email':email}],
+                 'subject':subject,'textContent':body}
+        request=Request('https://api.brevo.com/v3/smtp/email',data=json.dumps(payload).encode(),
+                        headers={'api-key':os.environ['UZAR_BREVO_API_KEY'],'Content-Type':'application/json','Accept':'application/json'},method='POST')
+        with urlopen(request,timeout=15) as response:
+            if response.status!=201 or not json.loads(response.read(16384)).get('messageId'):
+                raise OSError('Email delivery request not accepted')
+        return
+    if method!='smtp':
+        raise OSError('Email delivery provider not configured')
     msg = EmailMessage()
     msg['From'] = os.environ['UZAR_SMTP_FROM']; msg['To'] = email
-    msg['Subject'] = 'UZAR | ' + ('Ativação de acesso' if purpose == 'register' else 'Recuperação de senha')
-    msg.set_content('Olá!\n\nUse o código abaixo para '+('ativar seu acesso ao UZAR' if purpose=='register' else 'redefinir sua senha do UZAR')+'.\nEle vale por 10 minutos e só pode ser usado uma vez.\nNão compartilhe este código. Se não solicitou, ignore a mensagem.\n\nCódigo de confirmação:\n'+code)
+    msg['Subject'] = subject
+    msg.set_content(body)
     host=os.environ['UZAR_SMTP_HOST']; port=int(os.getenv('UZAR_SMTP_PORT','465'))
     context=ssl.create_default_context()
     if port==465:
@@ -59,7 +86,8 @@ def issue(db,email,role,purpose,phone=''):
 
 def verify(db,email,role,purpose,phone,code):
     if not configured(): abort(503)
-    if not re.fullmatch(r'\d{6}',code): abort(400)
+    code = re.sub(r'[\s-]', '', code)
+    if not re.fullmatch(r'[0-9]{6}',code): abort(400)
     # Commit the failure counter even when the request is denied.
     ok=False
     with db() as c:

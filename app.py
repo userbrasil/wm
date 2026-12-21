@@ -77,7 +77,7 @@ def recover():
   u=c.execute('SELECT * FROM users WHERE email=? AND role=?',(email,role)).fetchone()
   if not u or c.execute('SELECT 1 FROM profiles WHERE user_id=? AND blocked=1',(u['id'],)).fetchone():abort(403)
  # Old one-time recovery keys remain valid for existing accounts only; never issue new ones.
- if re.fullmatch(r'\d{6}',code): activation.verify(db,email,role,'recover','',code)
+ if re.fullmatch(r'[0-9]{6}',re.sub(r'[\s-]', '', code)): activation.verify(db,email,role,'recover','',code)
  else:
   with db() as c:
    c.execute('BEGIN IMMEDIATE');row=c.execute('SELECT code_hash FROM account_recovery WHERE user_id=?',(u['id'],)).fetchone()
